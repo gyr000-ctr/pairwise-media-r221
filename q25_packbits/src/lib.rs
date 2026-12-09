@@ -192,6 +192,75 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 /// 返回取值个数、总和、最小值、最大值与异或；错误码见 Code。
 /// 空流的 min 与 max 均为 0。
+///
+/// 实现不分配任何堆内存：对每个取值按位偏移做一次 8 字节小端未对齐加载，
+/// 右移去掉字内偏移后按位宽掩码；仅末尾不足 8 字节可读的少数取值退回逐位读取。
 pub fn unpack(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let (width, count) = header(data)?;
+    if count == 0 {
+        return Ok(Report { values: 0, sum: 0, min: 0, max: 0, xor: 0 });
+    }
+
+    let body = &data[HEADER..];
+    let w = width as usize;
+    let mask: u64 = if w == 32 { u32::MAX as u64 } else { (1u64 << w) - 1 };
+
+    let mut sum = 0u64;
+    let mut min = u32::MAX;
+    let mut max = 0u32;
+    let mut xor = 0u32;
+
+    // 能用一次 8 字节加载安全覆盖的取值个数：条件 (j*w)/8 + 8 <= body.len()，
+    // 即 j*w <= (body.len() - 8) * 8 + 7。
+    let fast = if body.len() >= 8 {
+        let max_bits = (body.len() - 8) * 8 + 7;
+        let n = max_bits / w + 1;
+        n.min(count)
+    } else {
+        0
+    };
+
+    let base = body.as_ptr();
+    let mut j = 0usize;
+    while j < fast {
+        let k = j * w;
+        let byte = k >> 3;
+        let shift = (k & 7) as u32;
+        // SAFETY: fast 的取值保证 byte + 8 <= body.len()，且 base 指向 body 起点。
+        let word = unsafe { (base.add(byte) as *const u64).read_unaligned() };
+        let v = ((u64::from_le(word) >> shift) & mask) as u32;
+        sum += v as u64;
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+        xor ^= v;
+        j += 1;
+    }
+
+    // 尾部：剩余取值不会超过约 64/w + 1 个，逐位读取即可，代价可忽略。
+    while j < count {
+        let k = j * w;
+        let mut v = 0u32;
+        let mut b = 0usize;
+        while b < w {
+            let kk = k + b;
+            let bit = (body[kk >> 3] >> (kk & 7)) & 1;
+            v |= (bit as u32) << b;
+            b += 1;
+        }
+        sum += v as u64;
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+        xor ^= v;
+        j += 1;
+    }
+
+    Ok(Report { values: count as u64, sum, min, max, xor })
 }
